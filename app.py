@@ -64,10 +64,74 @@ PERFUME_TYPES = {
     "after_shave": {"name": "After Shave",           "min": 1,  "max": 3,  "default": 2},
 }
 
+# ── Pricing rules ─────────────────────────────────────────────────────────────
+BASE_COST_PER_ML = 1       # perfume base, pesos per ml
+VOUCHER_MIN_QTY  = 10      # voucher applies when total bottles is MORE than this
+VOUCHER_RATE     = 0.05    # 5% off the liquid (oil + base) only
+
+# label -> oil price per ml, taken from the pricing sheet (so clients can't change it)
+OIL_PRICE = {o["label"]: float(o["value"]) for o in FRAG_COST_OPTIONS}
+
+# bottle label -> price (keep in sync with BOTTLE_OPTIONS in index.html).
+# Used by the status page to split bottle cost out of a saved row's Total Cost.
+BOTTLE_PRICE = {
+    "No packaging / Refill only": 0,
+    "30 ml Clear Chanel Glass":   29,
+    "30 ml Black Cap":            49,
+    "50 ml Clear Glass":          30,
+    "100 ml Clear Glass":         35,
+    "100 ml Gold Cap":            55,
+}
+
 # ── Best sellers cache (avoids hitting the Sheets API on every tab open) ──────
 BEST_SELLERS_TTL = 300  # seconds
 _best_sellers_cache = {"ts": 0, "data": None}
 GENDER_RE = re.compile(r"\(([MW])\)\s*$", re.IGNORECASE)
+
+
+def num(s):
+    """Parse a number out of a sheet cell (handles ₱, commas, blanks)."""
+    try:
+        return float(re.sub(r"[^\d.\-]", "", str(s)) or 0)
+    except ValueError:
+        return 0.0
+
+
+def price_cart(vol, pct, base_ml, bottle, croc, items):
+    """Price every perfume line on the server. Voucher applies to liquid only."""
+    oil_vol  = vol * pct / 100
+    base_vol = vol - oil_vol
+
+    lines = [(i["label"], int(i.get("qty", 0))) for i in items
+             if i.get("label") in OIL_PRICE and int(i.get("qty", 0)) > 0]
+    qty_total = sum(q for _, q in lines)
+    rate = VOUCHER_RATE if qty_total > VOUCHER_MIN_QTY else 0
+
+    out = []
+    for label, q in lines:
+        liquid  = (oil_vol * OIL_PRICE[label] + base_vol * base_ml) * q
+        voucher = round(liquid * rate, 2)
+        out.append({
+            "label":   label,
+            "qty":     q,
+            "liquid":  round(liquid, 2),                 # oil + base, before voucher
+            "bottle":  round(bottle * q, 2),             # add-on: bottle/packaging
+            "crochet": round(croc * q, 2),               # add-on: crochet bag
+            "voucher": voucher,
+            "total":   round(liquid + (bottle + croc) * q - voucher, 2),  # after voucher
+        })
+
+    return {
+        "items":         out,
+        "qty_total":     qty_total,
+        "voucher_rate":  rate,
+        "voucher_total": round(sum(x["voucher"] for x in out), 2),
+        "bottle_total":  round(sum(x["bottle"] for x in out), 2),
+        "crochet_total": round(sum(x["crochet"] for x in out), 2),
+        "grand_total":   round(sum(x["total"] for x in out), 2),
+        "oil_volume":    round(oil_vol, 2),
+        "base_volume":   round(base_vol, 2),
+    }
 
 
 def generate_order_id(existing_ids):
@@ -87,57 +151,39 @@ def index():
 @app.route("/calculate", methods=["POST"])
 def calculate():
     try:
-        data             = request.get_json()
-        total_volume     = float(data.get("total_volume", 0))
-        oil_percentage   = float(data.get("oil_percentage", 0))
-        perfume_type_key = data.get("perfume_type", "custom")
-        oil_cost_per_ml  = float(data.get("oil_cost_per_ml", 0) or 0)
-        base_cost_per_ml = float(data.get("base_cost_per_ml", 0) or 0)
-        bottle_cost      = float(data.get("bottle_cost", 0) or 0)
-        crochet_cost     = float(data.get("crochet_cost", 0) or 0)
+        d      = request.get_json()
+        vol    = float(d.get("total_volume", 0))
+        pct    = float(d.get("oil_percentage", 0))
+        bottle = float(d.get("bottle_cost", 0) or 0)
+        croc   = float(d.get("crochet_cost", 0) or 0)
+        key    = d.get("perfume_type", "custom")
 
-        if total_volume <= 0:
+        if vol <= 0:
             return jsonify({"error": "Total volume must be greater than 0"}), 400
-        if oil_percentage <= 0 or oil_percentage > 100:
+        if pct <= 0 or pct > 100:
             return jsonify({"error": "Oil percentage must be between 0 and 100"}), 400
-        if any(x < 0 for x in [oil_cost_per_ml, base_cost_per_ml, bottle_cost, crochet_cost]):
+        if bottle < 0 or croc < 0:
             return jsonify({"error": "Costs cannot be negative"}), 400
 
-        oil_volume      = total_volume * (oil_percentage / 100)
-        base_volume     = total_volume - oil_volume
-        base_percentage = 100 - oil_percentage
-        oil_cost        = oil_volume * oil_cost_per_ml
-        base_cost       = base_volume * base_cost_per_ml
-        liquid_cost     = oil_cost + base_cost
-        total_cost      = liquid_cost + bottle_cost + crochet_cost
-        cost_per_ml_out = total_cost / total_volume if total_volume > 0 else 0
+        cart = price_cart(vol, pct, BASE_COST_PER_ML, bottle, croc, d.get("items", []))
+        if not cart["items"]:
+            return jsonify({"error": "Add at least 1 perfume to your order"}), 400
 
-        warning = None
-        if perfume_type_key in PERFUME_TYPES:
-            ti            = PERFUME_TYPES[perfume_type_key]
-            perfume_label = ti["name"]
-            if oil_percentage < ti["min"] or oil_percentage > ti["max"]:
-                warning = (f"Note: {oil_percentage}% is outside the typical "
+        warning, label = None, "Custom Formulation"
+        if key in PERFUME_TYPES:
+            ti    = PERFUME_TYPES[key]
+            label = ti["name"]
+            if pct < ti["min"] or pct > ti["max"]:
+                warning = (f"Note: {pct}% is outside the typical "
                            f"{ti['min']}–{ti['max']}% range for {ti['name']}.")
-        else:
-            perfume_label = "Custom Formulation"
 
         return jsonify({
-            "oil_volume":         round(oil_volume, 2),
-            "base_volume":        round(base_volume, 2),
-            "base_percentage":    round(base_percentage, 2),
-            "total_volume":       total_volume,
-            "oil_percentage":     oil_percentage,
-            "perfume_label":      perfume_label,
-            "warning":            warning,
-            "oil_cost":           round(oil_cost, 2),
-            "base_cost":          round(base_cost, 2),
-            "liquid_cost":        round(liquid_cost, 2),
-            "bottle_cost":        round(bottle_cost, 2),
-            "crochet_cost":       round(crochet_cost, 2),
-            "total_cost":         round(total_cost, 2),
-            "cost_per_ml_output": round(cost_per_ml_out, 2),
-            "has_costs": oil_cost_per_ml > 0 or base_cost_per_ml > 0 or bottle_cost > 0,
+            **cart,
+            "total_volume":    vol,
+            "oil_percentage":  pct,
+            "base_percentage": round(100 - pct, 2),
+            "perfume_label":   label,
+            "warning":         warning,
         })
 
     except (ValueError, TypeError):
@@ -147,43 +193,46 @@ def calculate():
 @app.route("/place_order", methods=["POST"])
 def place_order():
     try:
-        data = request.get_json()
+        d = request.get_json()
+
+        cart = price_cart(
+            float(d["total_volume"]), float(d["oil_percentage"]), BASE_COST_PER_ML,
+            float(d.get("bottle_cost", 0) or 0), float(d.get("crochet_cost", 0) or 0),
+            d.get("items", []),
+        )
+        if not cart["items"]:
+            return jsonify({"error": "Your order is empty"}), 400
 
         ws = get_orders_sheet()
 
         # ── Get existing Order IDs to avoid collisions ────────────────────
-        all_values   = ws.get_all_values()
-        existing_ids = {row[0] for row in all_values[1:] if row}  # skip header
-        order_id     = generate_order_id(existing_ids)
+        existing = {r[0] for r in ws.get_all_values()[1:] if r}   # skip header
+        order_id = generate_order_id(existing)
 
         order_date    = datetime.now().strftime("%m/%d/%Y")
-        customer_name = data.get("customer_name", "").strip() or "—"
-        ordered_thru  = data.get("ordered_through", "Aging")
-        total_volume  = data.get("total_volume", "")
-        frag_oil_name = data.get("frag_oil_name", "")
-        croc_cost     = data.get("crochet_cost", 0)
-        frag_oil_vol  = data.get("oil_volume", "")
-        bottle_label  = data.get("bottle_label", "")
-        total_cost    = data.get("total_cost", "")
-        oil_pct       = data.get("oil_percentage", "")
+        customer_name = d.get("customer_name", "").strip() or "—"
 
-        row = [
+        # One row per perfume, all sharing the same Order ID.
+        # Columns A–N only. N = Order Count (bottles of this perfume).
+        # Voucher and bottle cost are not stored; the status page works them out.
+        rows = [[
             order_id,
             order_date,
             customer_name,
-            ordered_thru,
-            total_volume,
-            frag_oil_name,
-            croc_cost if float(croc_cost or 0) > 0 else "",
-            frag_oil_vol,
-            oil_pct,
-            bottle_label,
-            total_cost,
+            d.get("ordered_through", "Aging"),
+            d.get("total_volume", ""),
+            it["label"],
+            it["crochet"] if it["crochet"] > 0 else "",
+            cart["oil_volume"],                 # oil ml per bottle
+            d.get("oil_percentage", ""),
+            d.get("bottle_label", ""),
+            it["total"],                        # line total after voucher
             "Pending",
-            ""              # Comment
-        ]
+            "",                                 # Comment
+            it["qty"],                          # Order Count
+        ] for it in cart["items"]]
 
-        ws.append_row(row, value_input_option="USER_ENTERED")
+        ws.append_rows(rows, value_input_option="USER_ENTERED")
 
         _best_sellers_cache["data"] = None   # new order → refresh best sellers
 
@@ -196,35 +245,47 @@ def place_order():
 @app.route("/check_order_status", methods=["POST"])
 def check_order_status():
     try:
-        data = request.get_json()
-        order_id = data.get("order_id", "").strip().upper()
-
+        order_id = request.get_json().get("order_id", "").strip().upper()
         if not order_id:
             return jsonify({"error": "Please enter an Order ID"}), 400
 
-        ws = get_orders_sheet()
-        all_values = ws.get_all_values()
+        ws   = get_orders_sheet()
+        rows = [r for r in ws.get_all_values()[1:]
+                if r and r[0].strip().upper() == order_id]
+        if not rows:
+            return jsonify({"error": "Order ID not found"}), 404
 
-        for row in all_values[1:]:  # skip header
-            if len(row) > 0 and row[0].strip().upper() == order_id:
-                return jsonify({
-                    "success":        True,
-                    "order_id":       row[0],
-                    "order_date":     row[1]  if len(row) > 1  else "",
-                    "customer_name":  row[2]  if len(row) > 2  else "",
-                    "ordered_through":row[3]  if len(row) > 3  else "",
-                    "total_volume":   row[4]  if len(row) > 4  else "",
-                    "frag_oil_name":  row[5]  if len(row) > 5  else "",
-                    "crochet_cost":   row[6]  if len(row) > 6  else "0",
-                    "oil_volume":     row[7]  if len(row) > 7  else "",
-                    "oil_percentage": row[8]  if len(row) > 8  else "",
-                    "bottle_label":   row[9]  if len(row) > 9  else "",
-                    "total_cost":     row[10] if len(row) > 10 else "",
-                    "status":         row[11] if len(row) > 11 else "Pending",
-                    "comment":        row[12] if len(row) > 12 else "",
-                })
+        g = lambda r, i, dflt="": r[i] if len(r) > i and r[i] != "" else dflt
+        f = rows[0]
 
-        return jsonify({"error": "Order ID not found"}), 404
+        # Rebuild the breakdown from columns A–N (no extra sheet columns needed)
+        qtys     = [int(num(g(r, 13, 1)) or 1) for r in rows]   # old orders have no count → 1
+        rate     = VOUCHER_RATE if sum(qtys) > VOUCHER_MIN_QTY else 0
+        bottle_1 = BOTTLE_PRICE.get(g(f, 9), 0)                  # bottle price per piece
+        items = []
+        for r, q in zip(rows, qtys):
+            croc   = num(g(r, 6, 0))
+            total  = num(g(r, 10, 0))
+            bottle = round(bottle_1 * q, 2)
+            after  = total - bottle - croc                       # liquid after voucher
+            liquid = after / (1 - rate) if rate else after
+            items.append({"name": g(r, 5), "qty": q, "crochet": croc, "bottle": bottle,
+                          "voucher": round(liquid - after, 2), "total": total})
+
+        return jsonify({
+            "success":         True,
+            "order_id":        f[0],
+            "order_date":      g(f, 1),
+            "customer_name":   g(f, 2),
+            "ordered_through": g(f, 3),
+            "total_volume":    g(f, 4),
+            "oil_volume":      g(f, 7),
+            "oil_percentage":  g(f, 8),
+            "bottle_label":    g(f, 9),
+            "status":          g(f, 11, "Pending"),
+            "comment":         g(f, 12),
+            "items":           items,
+        })
 
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -232,7 +293,7 @@ def check_order_status():
 
 @app.route("/best_sellers")
 def best_sellers():
-    """Top 5 fragrance oils for men (M) and women (W), ranked by number of orders."""
+    """Top 5 fragrance oils for men (M) and women (W), ranked by bottles ordered."""
     try:
         now = time.time()
         if _best_sellers_cache["data"] and now - _best_sellers_cache["ts"] < BEST_SELLERS_TTL:
@@ -258,9 +319,10 @@ def best_sellers():
                 continue                              # no (M)/(W) tag → skip
             g = m.group(1).upper()
 
-            orders[g][name] += 1
+            qty = int(num(row[13])) if len(row) > 13 and row[13].strip() else 1
+            orders[g][name] += qty
             try:
-                volume[g][name] += float(row[4])
+                volume[g][name] += float(row[4]) * qty
             except (ValueError, TypeError):
                 pass
 
