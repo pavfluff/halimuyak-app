@@ -76,11 +76,11 @@ OIL_PRICE = {o["label"]: float(o["value"]) for o in FRAG_COST_OPTIONS}
 # Used by the status page to split bottle cost out of a saved row's Total Cost.
 BOTTLE_PRICE = {
     "No packaging / Refill only": 0,
-    "30 ml Clear Chanel Glass":   29,
+    "30 ml Clear Chanel Glass":   30,
     "30 ml Black Cap":            49,
-    "50 ml Clear Glass":          30,
-    "100 ml Clear Glass":         35,
-    "100 ml Gold Cap":            55,
+    "50 ml Clear Glass":          35,
+    "100 ml Clear Glass":         40,
+    "100 ml Gold Cap":            60,
 }
 
 # ── Best sellers cache (avoids hitting the Sheets API on every tab open) ──────
