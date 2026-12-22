@@ -9,7 +9,7 @@ services:
       - key: GOOGLE_CREDENTIALS
         sync: false
       - key: GOOGLE_DRIVE_FOLDER_ID
-        sync: false
+        value: 197pXZ2lX6PLYNjRMobeTU_QIMNdMDzj2
       - key: SELLER_PASSWORD
         sync: false
       - key: SECRET_KEY

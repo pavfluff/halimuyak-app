@@ -79,10 +79,11 @@ def seller_password():
     return os.environ.get("SELLER_PASSWORD", "fatcat").strip() or "fatcat"
 
 
+DEFAULT_DRIVE_FOLDER_ID = "197pXZ2lX6PLYNjRMobeTU_QIMNdMDzj2"
+
+
 def drive_folder_id():
-    raw = os.environ.get("GOOGLE_DRIVE_FOLDER_ID", "").strip()
-    if not raw:
-        return ""
+    raw = os.environ.get("GOOGLE_DRIVE_FOLDER_ID", DEFAULT_DRIVE_FOLDER_ID).strip() or DEFAULT_DRIVE_FOLDER_ID
     match = re.search(r"/folders/([a-zA-Z0-9_-]+)", raw)
     return match.group(1) if match else raw
 
@@ -96,10 +97,7 @@ def google_session():
 def upload_receipt_to_drive(file_storage, order_id, customer_name):
     folder_id = drive_folder_id()
     if not folder_id:
-        raise RuntimeError(
-            "GOOGLE_DRIVE_FOLDER_ID is not set. Create a Drive folder, share it "
-            "with the service account, and set the folder ID."
-        )
+        raise RuntimeError("Google Drive folder ID is missing.")
 
     original = secure_filename(file_storage.filename or "receipt")
     ext = os.path.splitext(original)[1].lower()
