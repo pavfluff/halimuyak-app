@@ -119,8 +119,9 @@
         .tab-panel { display: none; }
         .tab-panel.active { display: block; }
 
-        /* ── 3 tabs: slightly tighter buttons ── */
-        .tab-btn { font-size: 13px; padding: 12px 4px; }
+        /* ── 4 tabs: slightly tighter buttons ── */
+        .tab-bar { flex-wrap: wrap; }
+        .tab-btn { font-size: 12px; padding: 12px 4px; }
 
         /* ── Fragrance oil Men / Women sub-tabs ── */
         .oil-tab-bar { display: flex; gap: 10px; margin-bottom: 14px; }
@@ -174,12 +175,33 @@
 
         label { display: block; margin-bottom: 8px; color: #6b4423; font-weight: bold; font-size: 14px; }
 
-        input[type="text"], select {
+        input[type="text"], input[type="password"], input[type="file"], select {
             width: 100%; padding: 12px; border: 2px solid #d4b896;
             border-radius: 6px; font-size: 16px; font-family: inherit;
             background: #fff; transition: border-color 0.2s;
         }
-        input[type="text"]:focus, select:focus { outline: none; border-color: #6b4423; }
+        input[type="text"]:focus, input[type="password"]:focus, select:focus { outline: none; border-color: #6b4423; }
+
+        .seller-note {
+            font-size: 13px; color: #a0826d; margin: -6px 0 16px; line-height: 1.4;
+        }
+        .seller-msg {
+            display: none; margin-top: 14px; padding: 12px; border-radius: 6px;
+            font-size: 14px; line-height: 1.4;
+        }
+        .seller-msg.show { display: block; }
+        .seller-msg.ok { background: #e8f5e9; color: #1b5e20; border: 1px solid #388e3c; }
+        .seller-msg.err { background: #ffebee; color: #b71c1c; border: 1px solid #c62828; }
+        .status-card > button.seller-logout {
+            width: 100%; margin-top: 10px; padding: 10px; background: #fff;
+            color: #6b4423; border: 2px solid #e8d8c0; border-radius: 6px;
+            font-size: 14px; font-weight: bold; cursor: pointer; font-family: inherit;
+        }
+        .status-card > button.seller-logout:hover { background: #faf5ee; border-color: #6b4423; }
+        .seller-name-tabs {
+            display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px;
+        }
+        .seller-name-tabs .toggle-btn { flex: 1 1 28%; padding: 8px 4px; font-size: 13px; }
 
         .card-picker { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
 
@@ -530,6 +552,7 @@
         <button type="button" class="tab-btn active" data-tab="tab-order" onclick="switchTab('tab-order')">🛒 New Order</button>
         <button type="button" class="tab-btn" data-tab="tab-status" onclick="switchTab('tab-status')">📋 Order Status</button>
         <button type="button" class="tab-btn" data-tab="tab-bestsellers" onclick="switchTab('tab-bestsellers')">🏆 Best Sellers</button>
+        <button type="button" class="tab-btn" data-tab="tab-seller" onclick="switchTab('tab-seller')">💳 Seller</button>
     </div>
 
     <!-- ══ TAB: Check Order Status ══ -->
@@ -561,6 +584,45 @@
         <div class="bs-group">
             <div class="bs-group-title">👗 For Women</div>
             <div id="bsWomen"></div>
+        </div>
+    </div>
+
+    <!-- ══ TAB: Seller receipt upload ══ -->
+    <div class="tab-panel" id="tab-seller">
+        <div class="status-card" id="sellerLoginCard">
+            <div class="section-header" style="margin-top:0;">Seller Login</div>
+            <p class="seller-note">Enter the seller password to upload a GCash receipt for a picked-up order.</p>
+            <div class="form-group">
+                <label for="seller_password">Password</label>
+                <input type="password" id="seller_password" autocomplete="current-password">
+            </div>
+            <button type="button" onclick="sellerLogin()">Log In</button>
+            <div class="seller-msg" id="sellerLoginMsg"></div>
+        </div>
+
+        <div class="status-card" id="sellerUploadCard" style="display:none;">
+            <div class="section-header" style="margin-top:0;">Upload GCash Receipt</div>
+            <p class="seller-note">Choose a seller, then a picked-up order, then upload the GCash receipt. The order will be marked Paid.</p>
+            <div class="seller-name-tabs" id="sellerNameTabs">
+                <div class="toggle-btn selected" role="button" tabindex="0" data-seller="Aging" onclick="selectReceiptSeller(this)">Aging</div>
+                <div class="toggle-btn" role="button" tabindex="0" data-seller="Carol" onclick="selectReceiptSeller(this)">Carol</div>
+                <div class="toggle-btn" role="button" tabindex="0" data-seller="Shane" onclick="selectReceiptSeller(this)">Shane</div>
+                <div class="toggle-btn" role="button" tabindex="0" data-seller="Vherlie" onclick="selectReceiptSeller(this)">Vherlie</div>
+                <div class="toggle-btn" role="button" tabindex="0" data-seller="Khrishia" onclick="selectReceiptSeller(this)">Khrishia</div>
+            </div>
+            <div class="form-group">
+                <label for="seller_order">Picked Up Order</label>
+                <select id="seller_order">
+                    <option value="">Loading orders…</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label for="seller_receipt">GCash Receipt</label>
+                <input type="file" id="seller_receipt" accept=".jpg,.jpeg,.png,.webp,.gif,.pdf,image/*,application/pdf">
+            </div>
+            <button type="button" id="sellerUploadBtn" onclick="uploadSellerReceipt()">Upload Receipt</button>
+            <button type="button" class="seller-logout" onclick="sellerLogout()">Log Out</button>
+            <div class="seller-msg" id="sellerUploadMsg"></div>
         </div>
     </div>
 
@@ -766,6 +828,190 @@
         document.querySelector(`.tab-btn[data-tab="${tabId}"]`).classList.add("active");
         history.replaceState(null, "", "#" + tabId.replace("tab-", ""));
         if (tabId === "tab-bestsellers") loadBestSellers();
+        if (tabId === "tab-seller") refreshSellerPanel();
+    }
+
+    function showSellerMsg(id, text, ok) {
+        const el = document.getElementById(id);
+        el.textContent = text;
+        el.className = "seller-msg show " + (ok ? "ok" : "err");
+    }
+
+    function hideSellerMsg(id) {
+        const el = document.getElementById(id);
+        el.className = "seller-msg";
+        el.textContent = "";
+    }
+
+    async function refreshSellerPanel() {
+        hideSellerMsg("sellerLoginMsg");
+        hideSellerMsg("sellerUploadMsg");
+        try {
+            const res  = await fetch("/seller/me", { cache: "no-store", credentials: "same-origin" });
+            const data = await res.json();
+            if (data.logged_in) {
+                document.getElementById("sellerLoginCard").style.display = "none";
+                document.getElementById("sellerUploadCard").style.display = "block";
+                await loadPickedUpOrders();
+            } else {
+                document.getElementById("sellerLoginCard").style.display = "block";
+                document.getElementById("sellerUploadCard").style.display = "none";
+            }
+        } catch (err) {
+            showSellerMsg("sellerLoginMsg", "Could not check seller login.", false);
+        }
+    }
+
+    async function sellerLogin() {
+        hideSellerMsg("sellerLoginMsg");
+        const password = document.getElementById("seller_password").value;
+        if (!password) {
+            showSellerMsg("sellerLoginMsg", "Enter the seller password.", false);
+            return;
+        }
+        try {
+            const res  = await fetch("/seller/login", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                credentials: "same-origin",
+                cache: "no-store",
+                body: JSON.stringify({ password })
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                showSellerMsg("sellerLoginMsg", data.error || "Login failed.", false);
+                return;
+            }
+            document.getElementById("seller_password").value = "";
+            await refreshSellerPanel();
+        } catch (err) {
+            showSellerMsg("sellerLoginMsg", "Network error. Please try again.", false);
+        }
+    }
+
+    async function sellerLogout() {
+        hideSellerMsg("sellerUploadMsg");
+        try {
+            const res = await fetch("/seller/logout", {
+                method: "POST",
+                credentials: "same-origin",
+                cache: "no-store"
+            });
+            if (!res.ok) {
+                showSellerMsg("sellerUploadMsg", "Could not log out. Please try again.", false);
+                return;
+            }
+        } catch (err) {
+            showSellerMsg("sellerUploadMsg", "Could not log out. Please try again.", false);
+            return;
+        }
+        document.getElementById("seller_receipt").value = "";
+        document.getElementById("seller_password").value = "";
+        document.getElementById("sellerLoginCard").style.display = "block";
+        document.getElementById("sellerUploadCard").style.display = "none";
+        await refreshSellerPanel();
+    }
+
+    let pickedUpOrders = [];
+    let selectedReceiptSeller = "Aging";
+
+    function formatOrderPrice(price) {
+        const amount = Number(price) || 0;
+        return "₱" + amount.toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+
+    function renderSellerOrders() {
+        const select = document.getElementById("seller_order");
+        const seller = selectedReceiptSeller.toLowerCase();
+        const orders = pickedUpOrders.filter(o => String(o.seller || "").trim().toLowerCase() === seller);
+        if (!orders.length) {
+            select.innerHTML = `<option value="">No picked-up orders for ${escapeHtml(selectedReceiptSeller)}</option>`;
+            return;
+        }
+        select.innerHTML = '<option value="">Select customer order</option>' +
+            orders.map(o => {
+                const label = [
+                    o.customer_name,
+                    o.order_date,
+                    o.fragrance_oil,
+                    formatOrderPrice(o.price)
+                ].join(" - ");
+                return `<option value="${escapeHtml(o.order_id)}">${escapeHtml(label)}</option>`;
+            }).join("");
+    }
+
+    function selectReceiptSeller(el) {
+        document.querySelectorAll("#sellerNameTabs .toggle-btn").forEach(btn => btn.classList.remove("selected"));
+        el.classList.add("selected");
+        selectedReceiptSeller = el.dataset.seller;
+        renderSellerOrders();
+    }
+
+    async function loadPickedUpOrders() {
+        const select = document.getElementById("seller_order");
+        select.innerHTML = '<option value="">Loading orders…</option>';
+        try {
+            const res  = await fetch("/seller/picked_up_orders", { cache: "no-store", credentials: "same-origin" });
+            const data = await res.json();
+            if (res.status === 401) {
+                await refreshSellerPanel();
+                return;
+            }
+            if (!res.ok) {
+                pickedUpOrders = [];
+                select.innerHTML = '<option value="">Could not load orders</option>';
+                showSellerMsg("sellerUploadMsg", data.error || "Could not load picked-up orders.", false);
+                return;
+            }
+            pickedUpOrders = data.orders || [];
+            renderSellerOrders();
+        } catch (err) {
+            pickedUpOrders = [];
+            select.innerHTML = '<option value="">Could not load orders</option>';
+            showSellerMsg("sellerUploadMsg", "Network error while loading orders.", false);
+        }
+    }
+
+    async function uploadSellerReceipt() {
+        hideSellerMsg("sellerUploadMsg");
+        const orderId = document.getElementById("seller_order").value;
+        const file    = document.getElementById("seller_receipt").files[0];
+        const btn     = document.getElementById("sellerUploadBtn");
+        if (!orderId) {
+            showSellerMsg("sellerUploadMsg", "Select a picked-up order.", false);
+            return;
+        }
+        if (!file) {
+            showSellerMsg("sellerUploadMsg", "Choose a GCash receipt file.", false);
+            return;
+        }
+
+        const form = new FormData();
+        form.append("order_id", orderId);
+        form.append("receipt", file);
+        btn.disabled = true;
+        btn.textContent = "Uploading…";
+        try {
+            const res  = await fetch("/seller/upload_receipt", { method: "POST", body: form, credentials: "same-origin", cache: "no-store" });
+            const data = await res.json();
+            if (res.status === 401) {
+                await refreshSellerPanel();
+                return;
+            }
+            if (!res.ok) {
+                showSellerMsg("sellerUploadMsg", data.error || "Upload failed.", false);
+                return;
+            }
+            document.getElementById("seller_receipt").value = "";
+            showSellerMsg("sellerUploadMsg",
+                `${data.order_id} is now Paid. Receipt saved to Google Drive.`, true);
+            await loadPickedUpOrders();
+        } catch (err) {
+            showSellerMsg("sellerUploadMsg", "Network error. Please try again.", false);
+        } finally {
+            btn.disabled = false;
+            btn.textContent = "Upload Receipt";
+        }
     }
 
     // ── Best sellers ─────────────────────────────────────────────────────
@@ -1216,6 +1462,8 @@
                 "Processing": { bg: "#e3f2fd", border: "#1976d2", text: "#0d47a1" },
                 "Ready":      { bg: "#e8f5e9", border: "#388e3c", text: "#1b5e20" },
                 "Completed":  { bg: "#f3e5f5", border: "#7b1fa2", text: "#4a148c" },
+                "Picked Up":  { bg: "#e8f5e9", border: "#2e7d32", text: "#1b5e20" },
+                "Paid":       { bg: "#e3f2fd", border: "#1565c0", text: "#0d47a1" },
                 "Cancelled":  { bg: "#ffebee", border: "#c62828", text: "#b71c1c" },
             };
             const sc = statusColors[data.status] || { bg: "#faf5ee", border: "#6b4423", text: "#6b4423" };

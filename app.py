@@ -1,4 +1,6 @@
-from flask import Flask, render_template, request, jsonify
+from flask import Flask, render_template, request, jsonify, session
+from functools import wraps
+from hmac import compare_digest
 import pandas as pd
 import requests
 import io
@@ -10,10 +12,16 @@ from collections import Counter
 from datetime import datetime
 import gspread
 from google.oauth2.service_account import Credentials
+from google.auth.transport.requests import AuthorizedSession, Request as GoogleAuthRequest
+from werkzeug.utils import secure_filename
 import os
 import json
 
 app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY") or os.urandom(32).hex()
+app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -40,6 +48,150 @@ def get_orders_sheet():
     gc    = gspread.authorize(creds)
     sh    = gc.open_by_key(SHEET_ID)
     return sh.worksheet(ORDERS_TAB)
+
+
+ALLOWED_RECEIPT_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".pdf", ".gif"}
+PAID_COMMENT = "Done - Uploaded receipt via app"
+
+
+def cell(row, index, default=""):
+    return row[index] if len(row) > index and str(row[index]).strip() != "" else default
+
+
+def normalize_status(status):
+    return " ".join(str(status or "").strip().lower().split())
+
+
+def seller_logged_in():
+    return session.get("seller") is True
+
+
+def seller_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not seller_logged_in():
+            return jsonify({"error": "Please log in as a seller first"}), 401
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+def seller_password():
+    return os.environ.get("SELLER_PASSWORD", "fatcat").strip() or "fatcat"
+
+
+def drive_folder_id():
+    raw = os.environ.get("GOOGLE_DRIVE_FOLDER_ID", "").strip()
+    if not raw:
+        return ""
+    match = re.search(r"/folders/([a-zA-Z0-9_-]+)", raw)
+    return match.group(1) if match else raw
+
+
+def google_session():
+    if not credentials.valid:
+        credentials.refresh(GoogleAuthRequest())
+    return AuthorizedSession(credentials)
+
+
+def upload_receipt_to_drive(file_storage, order_id, customer_name):
+    folder_id = drive_folder_id()
+    if not folder_id:
+        raise RuntimeError(
+            "GOOGLE_DRIVE_FOLDER_ID is not set. Create a Drive folder, share it "
+            "with the service account, and set the folder ID."
+        )
+
+    original = secure_filename(file_storage.filename or "receipt")
+    ext = os.path.splitext(original)[1].lower()
+    if ext not in ALLOWED_RECEIPT_EXTS:
+        raise ValueError("Upload a receipt image or PDF (JPG, PNG, WEBP, GIF, or PDF).")
+
+    safe_name = secure_filename(customer_name) or "customer"
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    filename = f"{order_id}_{safe_name}_{stamp}{ext}"
+    mime = file_storage.mimetype or "application/octet-stream"
+    file_bytes = file_storage.read()
+    if not file_bytes:
+        raise ValueError("The receipt file is empty.")
+
+    metadata = {"name": filename, "parents": [folder_id]}
+    boundary = "halimuyak_receipt_boundary"
+    body = (
+        f"--{boundary}\r\n"
+        "Content-Type: application/json; charset=UTF-8\r\n\r\n"
+        f"{json.dumps(metadata)}\r\n"
+        f"--{boundary}\r\n"
+        f"Content-Type: {mime}\r\n\r\n"
+    ).encode("utf-8") + file_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    response = google_session().post(
+        "https://www.googleapis.com/upload/drive/v3/files"
+        "?uploadType=multipart&supportsAllDrives=true&fields=id,name,webViewLink",
+        data=body,
+        headers={"Content-Type": f"multipart/related; boundary={boundary}"},
+        timeout=60,
+    )
+    if response.status_code >= 400:
+        raise RuntimeError(
+            "Could not upload the receipt to Google Drive. "
+            "Make sure the folder is shared with the service account as Editor."
+        )
+    return response.json()
+
+
+def picked_up_orders(rows):
+    grouped = {}
+    for row in rows:
+        if not row or not str(row[0]).strip():
+            continue
+        order_id = str(row[0]).strip().upper()
+        grouped.setdefault(order_id, []).append(row)
+
+    orders = []
+    for order_id, order_rows in grouped.items():
+        statuses = [normalize_status(cell(r, 11, "Pending")) for r in order_rows]
+        if statuses and all(status == "picked up" for status in statuses):
+            first = order_rows[0]
+            oils = []
+            price = 0.0
+            for row in order_rows:
+                oil = cell(row, 5)
+                if oil and oil not in oils:
+                    oils.append(oil)
+                price += num(cell(row, 10, 0))
+            seller = cell(first, 3, "Aging").strip() or "Aging"
+            orders.append({
+                "order_id": order_id,
+                "customer_name": cell(first, 2, "—"),
+                "order_date": cell(first, 1),
+                "fragrance_oil": ", ".join(oils) if oils else "—",
+                "price": round(price, 2),
+                "seller": seller,
+            })
+    orders.sort(key=lambda o: (o["customer_name"].lower(), o["order_id"]))
+    return orders
+
+
+def mark_order_paid(ws, order_id):
+    values = ws.get_all_values()
+    updates = []
+    matched = []
+    for index, row in enumerate(values):
+        if index == 0 or not row:
+            continue
+        if str(row[0]).strip().upper() != order_id:
+            continue
+        matched.append(row)
+        row_num = index + 1
+        updates.append({"range": f"L{row_num}", "values": [["Paid"]]})
+        updates.append({"range": f"M{row_num}", "values": [[PAID_COMMENT]]})
+
+    if not matched:
+        raise ValueError("Order ID not found")
+    if not all(normalize_status(cell(r, 11, "Pending")) == "picked up" for r in matched):
+        raise ValueError("This order is no longer marked as Picked Up")
+
+    ws.batch_update(updates, value_input_option="USER_ENTERED")
 
 # ── Fragrance oil pricing CSV URL ─────────────────────────────────────────────
 PRICING_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vRcjPxbOlxLk02eJyc_KBecdIeG0gOFULpb0dDgfA4zy2vIKyMSZlg5NxTGH1_vaKu3iBxneRSB_xuX/pub?gid=590550743&single=true&output=csv"
@@ -336,6 +488,92 @@ def best_sellers():
 
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+
+def seller_json(payload, status=200):
+    response = jsonify(payload)
+    response.status_code = status
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.route("/seller/me")
+def seller_me():
+    return seller_json({"logged_in": seller_logged_in()})
+
+
+@app.route("/seller/login", methods=["POST"])
+def seller_login():
+    expected_pass = seller_password()
+    data = request.get_json(silent=True) or {}
+    password = str(data.get("password", ""))
+    if not compare_digest(password.encode("utf-8"), expected_pass.encode("utf-8")):
+        return seller_json({"error": "Invalid seller password"}, 401)
+
+    session.clear()
+    session["seller"] = True
+    session.permanent = True
+    return seller_json({"success": True})
+
+
+@app.route("/seller/logout", methods=["POST"])
+def seller_logout():
+    session.clear()
+    session.modified = True
+    return seller_json({"success": True})
+
+
+@app.route("/seller/picked_up_orders")
+@seller_required
+def seller_picked_up_orders():
+    try:
+        ws = get_orders_sheet()
+        orders = picked_up_orders(ws.get_all_values()[1:])
+        return jsonify({"success": True, "orders": orders})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/seller/upload_receipt", methods=["POST"])
+@seller_required
+def seller_upload_receipt():
+    try:
+        order_id = str(request.form.get("order_id", "")).strip().upper()
+        receipt = request.files.get("receipt")
+        if not order_id:
+            return jsonify({"error": "Please select an order"}), 400
+        if not receipt or not receipt.filename:
+            return jsonify({"error": "Please choose a GCash receipt file"}), 400
+
+        ws = get_orders_sheet()
+        rows = [r for r in ws.get_all_values()[1:]
+                if r and str(r[0]).strip().upper() == order_id]
+        if not rows:
+            return jsonify({"error": "Order ID not found"}), 404
+        if not all(normalize_status(cell(r, 11, "Pending")) == "picked up" for r in rows):
+            return jsonify({"error": "Only Picked Up orders can receive a GCash receipt"}), 400
+
+        customer_name = cell(rows[0], 2, "customer")
+        uploaded = upload_receipt_to_drive(receipt, order_id, customer_name)
+        mark_order_paid(ws, order_id)
+
+        return jsonify({
+            "success": True,
+            "order_id": order_id,
+            "customer_name": customer_name,
+            "status": "Paid",
+            "comment": PAID_COMMENT,
+            "drive_file": uploaded.get("name"),
+        })
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.errorhandler(413)
+def receipt_too_large(_error):
+    return jsonify({"error": "Receipt file is too large. Maximum size is 8 MB."}), 413
 
 
 if __name__ == "__main__":

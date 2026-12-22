@@ -8,3 +8,9 @@ services:
     envVars:
       - key: GOOGLE_CREDENTIALS
         sync: false
+      - key: GOOGLE_DRIVE_FOLDER_ID
+        sync: false
+      - key: SELLER_PASSWORD
+        sync: false
+      - key: SECRET_KEY
+        sync: false
