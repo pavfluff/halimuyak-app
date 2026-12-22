@@ -12,6 +12,7 @@ from collections import Counter
 from datetime import datetime
 import gspread
 from google.oauth2.service_account import Credentials
+from google.oauth2.credentials import Credentials as UserCredentials
 from google.auth.transport.requests import AuthorizedSession, Request as GoogleAuthRequest
 from werkzeug.utils import secure_filename
 import os
@@ -94,6 +95,29 @@ def google_session():
     return AuthorizedSession(credentials)
 
 
+def drive_upload_session():
+    """Upload receipts as the Gmail owner, not the service account."""
+    client_id = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+    client_secret = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
+    refresh_token = os.environ.get("GOOGLE_OAUTH_REFRESH_TOKEN", "").strip()
+    if not (client_id and client_secret and refresh_token):
+        raise RuntimeError(
+            "Google Drive upload is not configured. Set GOOGLE_OAUTH_CLIENT_ID, "
+            "GOOGLE_OAUTH_CLIENT_SECRET, and GOOGLE_OAUTH_REFRESH_TOKEN."
+        )
+
+    user_creds = UserCredentials(
+        token=None,
+        refresh_token=refresh_token,
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=client_id,
+        client_secret=client_secret,
+        scopes=["https://www.googleapis.com/auth/drive"],
+    )
+    user_creds.refresh(GoogleAuthRequest())
+    return AuthorizedSession(user_creds)
+
+
 def upload_receipt_to_drive(file_storage, order_id, customer_name):
     folder_id = drive_folder_id()
     if not folder_id:
@@ -122,7 +146,7 @@ def upload_receipt_to_drive(file_storage, order_id, customer_name):
         f"Content-Type: {mime}\r\n\r\n"
     ).encode("utf-8") + file_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
 
-    response = google_session().post(
+    response = drive_upload_session().post(
         "https://www.googleapis.com/upload/drive/v3/files"
         "?uploadType=multipart&supportsAllDrives=true&fields=id,name,webViewLink",
         data=body,
@@ -130,9 +154,14 @@ def upload_receipt_to_drive(file_storage, order_id, customer_name):
         timeout=60,
     )
     if response.status_code >= 400:
+        detail = ""
+        try:
+            detail = response.json().get("error", {}).get("message", "")
+        except ValueError:
+            detail = response.text[:300]
         raise RuntimeError(
             "Could not upload the receipt to Google Drive. "
-            "Make sure the folder is shared with the service account as Editor."
+            + (detail or "Check the Google OAuth settings and Drive folder access.")
         )
     return response.json()
 
